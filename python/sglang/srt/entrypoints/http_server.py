@@ -47,7 +47,6 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import ORJSONResponse, Response, StreamingResponse
 
-from sglang.srt.afd.afd_type import AFDRole
 from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.entrypoints.engine import _launch_subprocesses
 from sglang.srt.entrypoints.openai.protocol import (
@@ -115,7 +114,11 @@ from sglang.srt.utils import (
     kill_process_tree,
     set_uvicorn_logging_configs,
 )
-from sglang.srt.warmup import execute_warmups
+from sglang.srt.warmup import (
+    execute_warmups,
+    get_custom_warmup_names,
+    should_skip_server_warmup,
+)
 from sglang.utils import get_exception_traceback
 from sglang.version import __version__
 
@@ -264,10 +267,11 @@ async def lifespan(fast_api_app: FastAPI):
         traceback.print_exc()
         logger.warning(f"Can not initialize OpenAIServingResponses, error: {e}")
 
-    if server_args.warmups is not None:
+    custom_warmups = get_custom_warmup_names(server_args)
+    if custom_warmups:
         await execute_warmups(
             server_args.disaggregation_mode,
-            server_args.warmups.split(","),
+            custom_warmups,
             _global_state.tokenizer_manager,
         )
         logger.info("Warmup ended")
@@ -1438,7 +1442,7 @@ def _wait_and_warmup(
     pipe_finish_writer: Optional[multiprocessing.connection.Connection],
     launch_callback: Optional[Callable[[], None]] = None,
 ):
-    if server_args.skip_server_warmup or server_args.afd_role == AFDRole.AFD_ROLE_FFN:
+    if should_skip_server_warmup(server_args):
         _global_state.tokenizer_manager.server_status = ServerStatus.Up
     else:
         if not _execute_server_warmup(

@@ -77,6 +77,9 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         server_args: ServerArgs,
         port_args: PortArgs,
     ):
+        self._detok_log_tag = (
+            "[AFD-DETOK]" if server_args.afd_config is not None else "[DETOK]"
+        )
         # Init inter-process communication
         context = zmq.Context(2)
         self.recv_from_scheduler = get_zmq_socket(
@@ -113,8 +116,31 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
 
     def event_loop(self):
         """The event loop that handles requests"""
+        logger.debug("%s event_loop starting (pid=%d)", self._detok_log_tag, os.getpid())
+        poller = zmq.Poller()
+        poller.register(self.recv_from_scheduler, zmq.POLLIN)
+        idle_poll_count = 0
+        msg_count = 0
         while True:
+            poll_events = dict(poller.poll(1000))
+            if not poll_events:
+                idle_poll_count += 1
+                continue
+            idle_poll_count = 0
             recv_obj = self.recv_from_scheduler.recv_pyobj()
+            msg_count += 1
+            if msg_count <= 10 or msg_count % 100 == 0:
+                logger.debug(
+                    "%s recv msg #%d: type=%s, rids=%s",
+                    self._detok_log_tag,
+                    msg_count,
+                    type(recv_obj).__name__,
+                    (
+                        getattr(recv_obj, "rids", None)[:3]
+                        if getattr(recv_obj, "rids", None)
+                        else None
+                    ),
+                )
             output = self._request_dispatcher(recv_obj)
             if output is not None:
                 self.send_to_tokenizer.send_pyobj(output)
@@ -151,6 +177,13 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
 
     def handle_batch_token_id_out(self, recv_obj: BatchTokenIDOut):
         bs = len(recv_obj.rids)
+        logger.debug(
+            "%s handle_batch_token_id_out: bs=%d, rids=%s, " "finished=%s",
+            self._detok_log_tag,
+            bs,
+            recv_obj.rids[:5],
+            recv_obj.finished_reasons[:5],
+        )
 
         # Initialize decode status
         read_ids, surr_ids = [], []
@@ -290,14 +323,27 @@ def run_detokenizer_process(
     configure_logger(server_args)
     parent_process = psutil.Process().parent()
 
+    detok_log_tag = "[AFD-DETOK]" if server_args.afd_config is not None else "[DETOK]"
+    logger.info(
+        "%s DetokenizerManager starting (pid=%d): "
+        "detokenizer_ipc_name=%s, tokenizer_ipc_name=%s",
+        detok_log_tag,
+        os.getpid(),
+        port_args.detokenizer_ipc_name,
+        port_args.tokenizer_ipc_name,
+    )
+
+    manager = None
     try:
         manager = DetokenizerManager(server_args, port_args)
+        logger.info("%s DetokenizerManager initialized, entering event loop", detok_log_tag)
         if server_args.tokenizer_worker_num > 1:
             manager.multi_http_worker_event_loop()
         else:
             manager.event_loop()
     except Exception:
-        manager.maybe_clear_socket_mapping()
+        if manager is not None:
+            manager.maybe_clear_socket_mapping()
         traceback = get_exception_traceback()
         logger.error(f"DetokenizerManager hit an exception: {traceback}")
         parent_process.send_signal(signal.SIGQUIT)

@@ -27,3 +27,8 @@ class AFDProxyAttention(nn.Module):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         return hidden_states
+
+
+class AFDProxyMLP(nn.Module):
+    def forward(self, hidden_states: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        return hidden_states

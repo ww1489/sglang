@@ -34,7 +34,6 @@ import zmq
 from torch.distributed import barrier
 
 from sglang.global_config import global_config
-from sglang.srt.afd.afd_type import AFDRole
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.constrained.base_grammar_backend import (
     INVALID_GRAMMAR_OBJ,
@@ -68,7 +67,6 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe import initialize_moe_config
 from sglang.srt.managers.io_struct import (
     AbortReq,
-    AFSyncReq,
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     ClearHiCacheReqInput,
@@ -279,18 +277,14 @@ class Scheduler(
                 self.dp_size,
             )
         )
+        self._sched_log_tag = "[AFD-SCHED]" if server_args.afd_config is not None else "[SCHED]"
 
         # Init model config
         self.model_config = ModelConfig.from_server_args(server_args)
 
-        # Init afd config
-        self.afd_role = None
-        self.init_afd_config()
-
         # Init inter-process communication
         context = zmq.Context(2)
         self.idle_sleeper = None
-        self.afd_send_to_ffn, self.afd_recv_from_attn = None, None
         if self.pp_rank == 0 and self.attn_tp_rank == 0:
             self.recv_from_tokenizer = get_zmq_socket(
                 context, zmq.PULL, port_args.scheduler_input_ipc_name, False
@@ -301,6 +295,14 @@ class Scheduler(
 
             self.send_to_tokenizer = get_zmq_socket(
                 context, zmq.PUSH, port_args.tokenizer_ipc_name, False
+            )
+            logger.info(
+                "%s ZMQ sockets: scheduler_input=%s, "
+                "detokenizer=%s, tokenizer=%s",
+                self._sched_log_tag,
+                port_args.scheduler_input_ipc_name,
+                port_args.detokenizer_ipc_name,
+                port_args.tokenizer_ipc_name,
             )
             if server_args.skip_tokenizer_init:
                 # Directly send to the TokenizerManager
@@ -317,17 +319,6 @@ class Scheduler(
                 self.recv_from_tokenizer,
                 self.recv_from_rpc,
             ]
-
-            if self.tp_rank == 0:
-                if self.afd_role == AFDRole.AFD_ROLE_ATTN:
-                    self.afd_send_to_ffn = get_zmq_socket(
-                        context, zmq.PUSH, port_args.afd_ipc_name, False
-                    )
-                elif self.afd_role == AFDRole.AFD_ROLE_FFN:
-                    self.afd_recv_from_attn = get_zmq_socket(
-                        context, zmq.PULL, port_args.afd_ipc_name, True
-                    )
-                    recv_sockets.append(self.afd_recv_from_attn)
 
             if self.server_args.sleep_on_idle:
                 self.idle_sleeper = IdleSleeper(recv_sockets)
@@ -632,7 +623,6 @@ class Scheduler(
                 (UnloadLoRAAdapterReqInput, self.unload_lora_adapter),
                 (MultiTokenizerRegisterReq, self.register_multi_tokenizer),
                 (GetLoadReqInput, self.get_load),
-                (AFSyncReq, self.handle_afd_sync),
             ]
         )
 
@@ -888,22 +878,27 @@ class Scheduler(
         if hasattr(self.model_config.hf_config, "num_experts_per_tok"):
             initialize_moe_config(self.server_args)
 
-    def init_afd_config(self):
-        if self.server_args.afd_role is None:
-            return
-
-        if self.model_config.hf_config.architectures[0] not in ["Qwen3MoeForCausalLM"]:
-            logging.warning("AFD is not supported for the target model, disabled.")
-            return
-
-        self.afd_role = self.server_args.afd_role
-
     @DynamicGradMode()
     def event_loop_normal(self):
         """A normal scheduler loop."""
+        _idle_log_counter = 0
         while True:
             recv_reqs = self.recv_requests()
+            if recv_reqs:
+                logger.debug(
+                    "[AFD-SCHED] recv_requests: got %d requests, types=%s",
+                    len(recv_reqs),
+                    [type(r).__name__ for r in recv_reqs],
+                )
             self.process_input_requests(recv_reqs)
+            if recv_reqs and len(self.waiting_queue) == 0:
+                logger.debug(
+                    "[AFD-SCHED] after process_input: waiting_queue=%d, "
+                    "running_batch_empty=%s, running_batch_reqs=%d",
+                    len(self.waiting_queue),
+                    self.running_batch.is_empty(),
+                    len(self.running_batch.reqs),
+                )
 
             batch = self.get_next_batch_to_run()
             self.cur_batch = batch
@@ -913,36 +908,31 @@ class Scheduler(
                     trace_event("schedule", req.rid)
 
             if batch:
-                self._afd_send_req_to_ffn(AFSyncReq())
-
+                _idle_log_counter = 0
+                logger.debug(
+                    "[AFD-SCHED] run_batch: forward_mode=%s, num_reqs=%d",
+                    batch.forward_mode,
+                    len(batch.reqs) if batch.reqs else 0,
+                )
                 result = self.run_batch(batch)
                 self.process_batch_result(batch, result)
             else:
                 # When the server is idle, do self-check and re-init some states
+                _idle_log_counter += 1
+                if _idle_log_counter == 1 or _idle_log_counter % 5000 == 0:
+                    logger.debug(
+                        "[AFD-SCHED] IDLE (no batch), iter=%d, "
+                        "waiting_queue=%d, running_batch_empty=%s, "
+                        "running_batch_reqs=%d",
+                        _idle_log_counter,
+                        len(self.waiting_queue),
+                        self.running_batch.is_empty(),
+                        len(self.running_batch.reqs),
+                    )
+
                 self.self_check_during_idle()
 
             self.last_batch = batch
-
-    def _afd_send_req_to_ffn(self, req):
-        if (
-            self.afd_role == AFDRole.AFD_ROLE_ATTN
-            and self.pp_rank == 0
-            and self.tp_rank == 0
-        ):
-            self.afd_send_to_ffn.send_pyobj(req)
-
-    @DynamicGradMode()
-    def event_loop_afd_ffn_normal(self):
-        """A normal scheduler loop for afd ffn."""
-        while True:
-            self.afd_ffn_running = False
-            recv_reqs = self.recv_requests()
-            self.process_input_requests(recv_reqs)
-
-            if self.afd_ffn_running:
-                self.tp_worker.model_runner.afd_forward_ffn()
-            else:
-                self.maybe_sleep_on_idle()
 
     @DynamicGradMode()
     def event_loop_overlap(self):
@@ -1141,9 +1131,20 @@ class Scheduler(
                 while True:
                     try:
                         recv_req = self.recv_from_tokenizer.recv_pyobj(zmq.NOBLOCK)
+                        if len(recv_reqs) < 5:
+                            logger.info(
+                                "[AFD-SCHED-RECV] recv req #%d from tokenizer: type=%s",
+                                len(recv_reqs),
+                                type(recv_req).__name__,
+                            )
                     except zmq.ZMQError:
                         break
                     recv_reqs.append(recv_req)
+                if recv_reqs:
+                    logger.info(
+                        "[AFD-SCHED-RECV] Total recv_reqs from tokenizer: %d",
+                        len(recv_reqs),
+                    )
 
                 while True:
                     try:
@@ -1154,28 +1155,6 @@ class Scheduler(
             else:
                 recv_reqs = None
 
-            if self.tp_rank == 0:
-                if self.afd_role == AFDRole.AFD_ROLE_ATTN:
-                    # send control reqs to ffn
-                    for req in recv_reqs:
-                        if not isinstance(
-                            req,
-                            (
-                                TokenizedGenerateReqInput,
-                                TokenizedEmbeddingReqInput,
-                                BatchTokenizedGenerateReqInput,
-                                BatchTokenizedEmbeddingReqInput,
-                            ),
-                        ):
-                            self.afd_send_to_ffn.send_pyobj(req)
-
-                elif self.afd_role == AFDRole.AFD_ROLE_FFN:
-                    while True:
-                        try:
-                            recv_afd = self.afd_recv_from_attn.recv_pyobj(zmq.NOBLOCK)
-                        except zmq.ZMQError:
-                            break
-                        recv_reqs.append(recv_afd)
         else:
             if self.attn_tp_rank == 0:
                 dp_offset = self.attn_dp_rank * self.attn_tp_size
@@ -1262,6 +1241,9 @@ class Scheduler(
                 or not self.running_batch.is_empty()
                 or len(self.offload_tags) > 0
             ):
+                logger.info(
+                    "[AFD-SCHED] Skipping health check req (running_batch not empty)"
+                )
                 self.return_health_check_ct += 1
                 continue
 
@@ -1637,6 +1619,18 @@ class Scheduler(
         # Process each request in the batch
         for tokenized_req in recv_req:
             self.handle_embedding_request(tokenized_req)
+
+    def _send_afd_idle_signal(self):
+        """Deprecated: local-idle AFD signals are unsafe.
+
+        In AFD each FFN worker may enter MoE/EP collectives, so all paired
+        attention ranks must agree on the same forward step. A local scheduler
+        becoming idle does not imply global AFD idleness; sending None from only
+        that rank can desynchronize FFN workers from ranks that still send real
+        metadata. Keep the method as a no-op for compatibility with older call
+        sites; FFN workers should simply block waiting for the next real step.
+        """
+        return
 
     def self_check_during_idle(self):
         self.check_memory()
@@ -2139,6 +2133,11 @@ class Scheduler(
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
         launch_done: Optional[threading.Event] = None,
     ):
+        logger.debug(
+            "[AFD-SCHED] process_batch_result called: forward_mode=%s, batch_size=%s",
+            batch.forward_mode,
+            batch.batch_size if hasattr(batch, "batch_size") else "N/A",
+        )
         if batch.forward_mode.is_decode():
             self.process_batch_result_decode(batch, result, launch_done)
             for req in batch.reqs:
@@ -2176,6 +2175,7 @@ class Scheduler(
             self.send_to_tokenizer.send_pyobj(HealthCheckOutput())
 
     def prepare_mlp_sync_batch(self, local_batch: ScheduleBatch):
+        afd_config = getattr(self.server_args, "afd_config", None)
         return self.prepare_mlp_sync_batch_raw(
             local_batch,
             dp_size=self.server_args.dp_size,
@@ -2187,6 +2187,9 @@ class Scheduler(
             speculative_num_draft_tokens=self.server_args.speculative_num_draft_tokens,
             require_mlp_tp_gather=require_mlp_tp_gather(self.server_args),
             disable_overlap_schedule=self.server_args.disable_overlap_schedule,
+            force_max_token_padding=(
+                afd_config is not None and afd_config.is_attention_server
+            ),
         )
 
     @staticmethod
@@ -2201,6 +2204,7 @@ class Scheduler(
         speculative_num_draft_tokens,
         require_mlp_tp_gather: bool,
         disable_overlap_schedule: bool,
+        force_max_token_padding: bool = False,
     ):
         # Check if other DP workers have running batches
         if local_batch is None:
@@ -2274,6 +2278,10 @@ class Scheduler(
             local_batch = get_idle_batch()
 
         if local_batch is not None:
+            if force_max_token_padding and max(global_num_tokens) > 0:
+                max_num_tokens = max(global_num_tokens)
+                global_num_tokens = [max_num_tokens] * len(global_num_tokens)
+
             # TODO: handle the case when moe_dense_tp_size != 1
             if not require_mlp_tp_gather:
                 local_batch.global_num_tokens = [num_tokens]
@@ -2793,10 +2801,6 @@ class Scheduler(
         self.send_to_detokenizer.send_pyobj(recv_req)
         return None
 
-    def handle_afd_sync(self, recv_req: AFSyncReq):
-        self.afd_ffn_running = True
-        return None
-
 
 class IdleSleeper:
     """
@@ -2913,12 +2917,7 @@ def run_scheduler_process(
         )
 
         disaggregation_mode: DisaggregationMode = scheduler.disaggregation_mode
-        if scheduler.afd_role is not None:
-            if scheduler.afd_role == AFDRole.AFD_ROLE_FFN:
-                scheduler.event_loop_afd_ffn_normal()
-            else:
-                scheduler.event_loop_normal()
-        elif disaggregation_mode == DisaggregationMode.NULL:
+        if disaggregation_mode == DisaggregationMode.NULL:
             if server_args.pp_size > 1:
                 scheduler.event_loop_pp()
             elif scheduler.enable_overlap:

@@ -11,6 +11,7 @@ python3 -m unittest test_tokenizer_manager.TestTokenizerResultExtraction
 python3 -m unittest test_tokenizer_manager.TestTokenizerManagerIntegration
 """
 
+import asyncio
 import unittest
 from typing import List, Optional, Union
 from unittest.mock import Mock, patch
@@ -18,6 +19,33 @@ from unittest.mock import Mock, patch
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.test.test_utils import DEFAULT_SMALL_MODEL_NAME_FOR_TEST
+
+
+class _StopHandleLoop(Exception):
+    pass
+
+
+class TestTokenizerManagerHandleLoop(unittest.TestCase):
+    def test_handle_loop_does_not_drop_raw_detokenizer_message(self):
+        calls = []
+
+        class FakeRecvSocket:
+            async def recv_multipart(self):
+                calls.append("recv_multipart")
+                return [b"raw-message"]
+
+            async def recv_pyobj(self):
+                calls.append("recv_pyobj")
+                raise _StopHandleLoop
+
+        manager = TokenizerManager.__new__(TokenizerManager)
+        manager.recv_from_detokenizer = FakeRecvSocket()
+        manager._result_dispatcher = Mock()
+
+        with self.assertRaises(_StopHandleLoop):
+            asyncio.run(manager.handle_loop())
+
+        self.assertEqual(calls, ["recv_pyobj"])
 
 
 class TestInputFormatDetection(unittest.TestCase):

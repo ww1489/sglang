@@ -57,12 +57,32 @@ class TestPortArgs(unittest.TestCase):
 
         port_args = PortArgs.init_new(server_args)
 
-        self.assertTrue(port_args.tokenizer_ipc_name.startswith("tcp://127.0.0.1:"))
+        self.assertTrue(port_args.tokenizer_ipc_name.startswith("ipc://"))
         self.assertTrue(
             port_args.scheduler_input_ipc_name.startswith("tcp://127.0.0.1:")
         )
-        self.assertTrue(port_args.detokenizer_ipc_name.startswith("tcp://127.0.0.1:"))
+        self.assertTrue(port_args.detokenizer_ipc_name.startswith("ipc://"))
         self.assertIsInstance(port_args.nccl_port, int)
+
+    @patch("sglang.srt.server_args.is_port_available")
+    def test_init_new_single_node_dp_attention_skips_occupied_zmq_port(
+        self, mock_is_port_available
+    ):
+        def is_available(port):
+            return port != 30234
+
+        mock_is_port_available.side_effect = is_available
+
+        server_args = MagicMock()
+        server_args.port = 30000
+        server_args.nccl_port = 12345
+        server_args.enable_dp_attention = True
+        server_args.nnodes = 1
+        server_args.dist_init_addr = None
+
+        port_args = PortArgs.init_new(server_args)
+
+        self.assertNotEqual(port_args.scheduler_input_ipc_name, "tcp://127.0.0.1:30238")
 
     @patch("sglang.srt.server_args.is_port_available")
     def test_init_new_with_dp_rank(self, mock_is_port_available):

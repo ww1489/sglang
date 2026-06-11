@@ -31,11 +31,14 @@ import requests
 import torch
 import torch.distributed as dist
 
-from sglang.srt.afd.afd_type import AFDRole
 from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.configs.model_config import AttentionArch, ModelConfig
-from sglang.srt.configs.update_config import adjust_config_with_unaligned_cpu_tp
+from sglang.srt.configs.update_config import (
+    get_moe_padding_size,
+    may_get_weight_block_size,
+    update_intermediate_size,
+)
 from sglang.srt.connector import ConnectorType
 from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
 from sglang.srt.distributed import (
@@ -181,6 +184,114 @@ UNBALANCED_MODEL_LOADING_TIMEOUT_S = 300
 logger = logging.getLogger(__name__)
 
 
+def _is_afd_warmup_forward_batch(forward_batch: ForwardBatch) -> bool:
+    sampling_info = getattr(forward_batch, "sampling_info", None)
+    custom_params = getattr(sampling_info, "custom_params", None)
+    if not custom_params:
+        return False
+
+    from sglang.srt.afd.forward_info import AFD_WARMUP_CUSTOM_PARAM
+
+    return any(
+        isinstance(params, dict) and params.get(AFD_WARMUP_CUSTOM_PARAM) is True
+        for params in custom_params
+    )
+
+
+def _should_prepare_afd_forward_info(forward_batch: ForwardBatch) -> bool:
+    if _get_afd_global_num_tokens(forward_batch) > 0:
+        return True
+
+    forward_mode = getattr(forward_batch, "forward_mode", None)
+    if forward_mode is not None and forward_mode.is_idle():
+        return False
+
+    input_ids = getattr(forward_batch, "input_ids", None)
+    if input_ids is None:
+        return False
+
+    return input_ids.shape[0] > 0
+
+
+def _get_afd_global_num_tokens(forward_batch: ForwardBatch) -> int:
+    global_num_tokens_cpu = getattr(forward_batch, "global_num_tokens_cpu", None)
+    if global_num_tokens_cpu is None:
+        return 0
+
+    total_tokens = 0
+    for value in global_num_tokens_cpu:
+        total_tokens += int(value.item() if hasattr(value, "item") else value)
+    return total_tokens
+
+
+def _get_afd_num_tokens_across_dp(
+    forward_batch: ForwardBatch, dp_size: int, local_num_tokens: int, dp_rank: int
+) -> torch.Tensor:
+    global_num_tokens_cpu = getattr(forward_batch, "global_num_tokens_cpu", None)
+    if global_num_tokens_cpu is not None:
+        values = [
+            int(value.item() if hasattr(value, "item") else value)
+            for value in global_num_tokens_cpu[:dp_size]
+        ]
+        if len(values) < dp_size:
+            values.extend([0] * (dp_size - len(values)))
+        return torch.tensor(values, dtype=torch.long)
+
+    values = [0] * dp_size
+    values[min(dp_rank, dp_size - 1)] = local_num_tokens
+    return torch.tensor(values, dtype=torch.long)
+
+
+def _get_afd_num_scheduled_tokens(
+    forward_batch: ForwardBatch, local_num_tokens: int
+) -> list[int]:
+    forward_mode = getattr(forward_batch, "forward_mode", None)
+    is_extend = (
+        forward_mode is not None
+        and hasattr(forward_mode, "is_extend")
+        and forward_mode.is_extend()
+    )
+    is_decode = (
+        forward_mode is not None
+        and hasattr(forward_mode, "is_decode")
+        and forward_mode.is_decode()
+    )
+
+    if is_extend:
+        extend_seq_lens_cpu = getattr(forward_batch, "extend_seq_lens_cpu", None)
+        if extend_seq_lens_cpu is not None:
+            values = [
+                int(value.item() if hasattr(value, "item") else value)
+                for value in extend_seq_lens_cpu
+            ]
+            if values and sum(values) <= local_num_tokens:
+                # DP padding extends input_ids/out_cache_loc but does not add a
+                # synthetic request. Treat padded tokens as part of the last
+                # scheduled request so ubatch slices still cover all tokens.
+                values[-1] += local_num_tokens - sum(values)
+                return values
+        return [local_num_tokens]
+
+    batch_size = int(getattr(forward_batch, "batch_size", local_num_tokens) or 0)
+    if is_decode and batch_size == local_num_tokens:
+        return [1] * local_num_tokens
+
+    return [local_num_tokens]
+
+
+def _sync_global_afd_role_from_config(server_args: ServerArgs) -> None:
+    afd_config = getattr(server_args, "afd_config", None)
+    if afd_config is None:
+        return
+
+    from sglang.srt.afd.afd_type import AFDRole
+
+    if afd_config.is_attention_server:
+        global_server_args_dict["afd_role"] = AFDRole.AFD_ROLE_ATTN
+    elif afd_config.is_ffn_server:
+        global_server_args_dict["afd_role"] = AFDRole.AFD_ROLE_FFN
+
+
 if _is_npu:
     import torch_npu
 
@@ -237,6 +348,7 @@ class ModelRunner:
         self.dist_port = nccl_port
         self.server_args = server_args
         self.is_draft_worker = is_draft_worker
+        self.dp_rank = dp_rank if dp_rank is not None else 0
         self.is_generation = model_config.is_generation
         self.is_multimodal = model_config.is_multimodal
         self.is_multimodal_chunked_prefill_supported = (
@@ -271,13 +383,28 @@ class ModelRunner:
                 "speculative_algorithm": self.spec_algorithm,
             }
         )
+        _sync_global_afd_role_from_config(server_args)
 
         # Init OpenMP threads binding for CPU
         if self.device == "cpu":
             self.init_threads_binding()
 
+        if server_args.afd_config is not None:
+            from sglang.srt.afd.net_utils import afd_debug_timer
+        else:
+            afd_debug_timer = None
+
         # Get memory before model loading
-        min_per_gpu_memory = self.init_torch_distributed()
+        if afd_debug_timer is not None:
+            with afd_debug_timer(
+                "attention.init_torch_distributed",
+                logger=logger,
+                tp_rank=tp_rank,
+                dp_rank=dp_rank,
+            ):
+                min_per_gpu_memory = self.init_torch_distributed()
+        else:
+            min_per_gpu_memory = self.init_torch_distributed()
 
         # CPU offload
         set_offloader(create_offloader_from_server_args(server_args, dp_rank=dp_rank))
@@ -287,7 +414,16 @@ class ModelRunner:
             deep_gemm_wrapper.update_deep_gemm_config(gpu_id, server_args)
 
         # Initialize the model runner
-        self.initialize(min_per_gpu_memory)
+        if afd_debug_timer is not None:
+            with afd_debug_timer(
+                "attention.initialize",
+                logger=logger,
+                tp_rank=tp_rank,
+                dp_rank=dp_rank,
+            ):
+                self.initialize(min_per_gpu_memory)
+        else:
+            self.initialize(min_per_gpu_memory)
 
         # Temporary cached values
         self.support_pp = (
@@ -332,9 +468,17 @@ class ModelRunner:
         )
         self.expert_location_updater = ExpertLocationUpdater()
 
+        afd_timer = None
+        if server_args.afd_config is not None:
+            from sglang.srt.afd.net_utils import afd_debug_timer as afd_timer
+
         # Load the model
         self.sampler = Sampler()
-        self.load_model()
+        if afd_timer is not None:
+            with afd_timer("attention.load_model", logger=logger, tp_rank=self.tp_rank):
+                self.load_model()
+        else:
+            self.load_model()
 
         # Check if the model is using hybrid SWA
         if (
@@ -427,6 +571,31 @@ class ModelRunner:
             server_args.max_running_requests,
             server_args.max_total_tokens,
         )
+
+        # AFD connector initialization (ATTN side)
+        self.afd_connector = None
+        afd_config = getattr(server_args, "afd_config", None)
+        if afd_config is not None and afd_config.is_attention_server:
+            from types import SimpleNamespace
+
+            from sglang.srt.afd.connector.factory import AFDConnectorFactory
+
+            # Build config wrapper with model_config for connector duck-typing
+            config_wrapper = SimpleNamespace(
+                afd_config=afd_config,
+                model_config=self.model_config,
+                parallel_config=SimpleNamespace(
+                    data_parallel_rank=getattr(self, "dp_rank", 0)
+                ),
+            )
+            with afd_timer(
+                "attention.init_afd_connector", logger=logger, tp_rank=self.tp_rank
+            ):
+                self.afd_connector = AFDConnectorFactory.create_connector(
+                    self.tp_rank, self.gpu_id, config_wrapper
+                )
+                self.afd_connector.init_afd_connector()
+
         if self.device == "cuda":
             self.init_cublas()
             self.init_attention_backend()
@@ -628,6 +797,11 @@ class ModelRunner:
             )
             raise
 
+        if self.server_args.afd_config is not None:
+            from sglang.srt.afd.net_utils import configure_afd_nccl_bootstrap_env
+
+            configure_afd_nccl_bootstrap_env(self.server_args.afd_config)
+
         if self.device == "cuda":
             backend = "nccl"
         elif self.device == "xpu":
@@ -752,9 +926,13 @@ class ModelRunner:
             model_loader_extra_config=self.server_args.model_loader_extra_config,
         )
         if self.device == "cpu":
+            from sglang.srt.configs.update_config import adjust_config_with_unaligned_cpu_tp
+
             self.model_config = adjust_config_with_unaligned_cpu_tp(
                 self.model_config, self.load_config, self.tp_size
             )
+        elif self.server_args.afd_config is None:
+            self._maybe_adjust_moe_intermediate_for_quantized_tp()
         if self.server_args.load_format == "gguf":
             monkey_patch_vllm_gguf_config()
 
@@ -783,6 +961,11 @@ class ModelRunner:
                 load_config=self.load_config,
                 device_config=DeviceConfig(self.device, self.gpu_id),
             )
+        from sglang.srt.afd.nvtx_annotation import (
+            install_sglang_forward_nvtx_annotation,
+        )
+
+        install_sglang_forward_nvtx_annotation(self.model)
         monkey_patch_vllm_parallel_state(reverse=True)
         monkey_patch_isinstance_for_vllm_base_layer(reverse=True)
 
@@ -844,6 +1027,35 @@ class ModelRunner:
             raise ValueError(
                 f"TP rank {self.tp_rank} could finish the model loading, but there are other ranks that didn't finish loading. It is likely due to unexpected failures (e.g., OOM) or a slow node."
             ) from None
+
+    def _maybe_adjust_moe_intermediate_for_quantized_tp(self) -> None:
+        """Pad only MoE/MLP intermediate sizes for quantized TP on CUDA.
+
+        This intentionally avoids changing attention head topology (unlike
+        adjust_config_with_unaligned_cpu_tp), so QKV sharding remains intact.
+        """
+        if self.device != "cuda":
+            return
+
+        if parse_connector_type(self.server_args.model_path) == ConnectorType.INSTANCE:
+            return
+
+        weight_block_size = may_get_weight_block_size(self.model_config, self.load_config)
+        if weight_block_size is None:
+            return
+
+        intermediate_padding_size = self.tp_size * get_moe_padding_size(weight_block_size)
+        if intermediate_padding_size <= 0:
+            return
+        self.model_config = update_intermediate_size(
+            self.model_config, "moe_intermediate_size", intermediate_padding_size
+        )
+        self.model_config = update_intermediate_size(
+            self.model_config, "intermediate_size", intermediate_padding_size
+        )
+        self.model_config = update_intermediate_size(
+            self.model_config, "intermediate_size_mlp", intermediate_padding_size
+        )
 
     def update_expert_location(
         self,
@@ -1996,6 +2208,14 @@ class ModelRunner:
         if forward_batch.global_num_tokens_cpu is not None:
             forward_batch.prepare_mlp_sync_batch(self)
 
+        # Inject AFD forward info for ATTN side
+        if self.afd_connector is not None and _should_prepare_afd_forward_info(
+            forward_batch
+        ):
+            self._prepare_afd_forward_info(forward_batch)
+        else:
+            forward_batch.afd_forward_info = None
+
         if forward_batch.forward_mode.is_decode():
             ret = self.forward_decode(
                 forward_batch,
@@ -2019,6 +2239,15 @@ class ModelRunner:
         else:
             raise ValueError(f"Invalid forward mode: {forward_batch.forward_mode}")
 
+        if self.afd_connector is not None:
+            logger.debug(
+                "[AFD] forward complete: mode=%s, has_logits=%s, "
+                "global_num_tokens_cpu=%s",
+                forward_batch.forward_mode,
+                ret is not None,
+                forward_batch.global_num_tokens_cpu,
+            )
+
         if (
             forward_batch.global_num_tokens_cpu is not None
             and self.pp_group.is_last_rank
@@ -2027,22 +2256,123 @@ class ModelRunner:
 
         return ret, can_run_graph
 
-    def afd_forward_ffn(self):
-        assert self.server_args.afd_role == AFDRole.AFD_ROLE_FFN
+    def _prepare_afd_forward_info(self, forward_batch: ForwardBatch):
+        """Build and attach AFDForwardInfo to the forward batch for ATTN side."""
+        from types import SimpleNamespace
 
-        # forward_batch fields like input_ids are needed in forwarding
-        placeholder = torch.zeros(0).to(self.device, non_blocking=True)
-        forward_batch = ForwardBatch(
-            forward_mode=0,
-            batch_size=0,
-            input_ids=placeholder,
-            req_pool_indices=placeholder,
-            seq_lens=placeholder,
-            out_cache_loc=placeholder,
-            seq_lens_sum=0,
+        from sglang.srt.afd.forward_info import AFDForwardInfo
+        import numpy as np
+
+        from sglang.srt.afd.ubatch_utils import (
+            UBatchSlice,
+            check_ubatch_thresholds,
+            maybe_create_ubatch_slices,
         )
 
-        self.model.forward(forward_batch.input_ids, None, forward_batch, None)
+        # batch_size is number of sequences, not tokens.
+        # Use input_ids.shape[0] for the actual token count being forwarded.
+        num_tokens = forward_batch.input_ids.shape[0]
+        configured_num_stages = int(
+            getattr(getattr(self.server_args, "afd_config", None), "num_afd_stages", 1)
+            or 1
+        )
+        num_stages = max(1, configured_num_stages)
+        num_scheduled_tokens = _get_afd_num_scheduled_tokens(forward_batch, num_tokens)
+        num_reqs_padded = max(
+            int(getattr(forward_batch, "batch_size", len(num_scheduled_tokens)) or 0),
+            len(num_scheduled_tokens),
+        )
+        afd_config = getattr(self.server_args, "afd_config", None)
+        forward_mode = getattr(forward_batch, "forward_mode", None)
+        uniform_decode = bool(
+            forward_mode is not None
+            and hasattr(forward_mode, "is_decode")
+            and forward_mode.is_decode()
+        )
+        should_ubatch = (
+            num_stages > 1
+            and afd_config is not None
+            and check_ubatch_thresholds(afd_config, num_tokens, uniform_decode)
+        )
+        ubatch_slices, ubatch_slices_padded = maybe_create_ubatch_slices(
+            should_ubatch=should_ubatch,
+            num_scheduled_tokens=np.asarray(num_scheduled_tokens, dtype=np.int32),
+            num_tokens_padded=num_tokens,
+            num_reqs_padded=num_reqs_padded,
+            num_ubatches=num_stages,
+        )
+        if ubatch_slices_padded is None:
+            num_stages = 1
+            ubatch_slices_padded = [
+                UBatchSlice(slice(0, num_reqs_padded), slice(0, num_tokens))
+            ]
+
+        stage_token_lens = [ubatch_slice.num_tokens for ubatch_slice in ubatch_slices_padded]
+        stage_start_locs = [
+            ubatch_slice.token_slice.start for ubatch_slice in ubatch_slices_padded
+        ]
+        stage_req_start_locs = [
+            ubatch_slice.request_slice.start for ubatch_slice in ubatch_slices_padded
+        ]
+        logger.debug(
+            "[AFD] _prepare_afd_forward_info: num_tokens=%d, dp_rank=%d, "
+            "world_rank=%d, forward_mode=%s",
+            num_tokens,
+            self.dp_rank,
+            self.afd_connector.world_rank,
+            forward_batch.forward_mode,
+        )
+        afd_info = AFDForwardInfo(
+            afd_tokens_start_loc=stage_start_locs,
+            afd_reqs_start_loc=stage_req_start_locs,
+            afd_stage_idx=0,
+            afd_connector=self.afd_connector,
+            afd_tokens_lens=stage_token_lens,
+            num_of_stages=num_stages,
+        )
+        forward_batch.afd_forward_info = afd_info
+
+        # Build dp_metadata_list and send to FFN side.
+        # After DP all-gather in prepare_attn, ALL ATTN ranks have the same
+        # total tokens. Following vLLM: set ALL slots to the same value (total).
+        # FFN uses num_tokens_across_dp_cpu[dp_rank] to size recv buffer.
+        dp_size = (
+            self.server_args.dp_size
+            if hasattr(self, "server_args")
+            else max(self.dp_rank + 1, 2)
+        )
+        stage_num_tokens_across_dp = [
+            torch.tensor(
+                [stage_len] * dp_size,
+                dtype=torch.long,
+            )
+            for stage_len in stage_token_lens
+        ]
+        dp_metadata_list = {
+            stage_idx: SimpleNamespace(num_tokens_across_dp_cpu=stage_counts)
+            for stage_idx, stage_counts in enumerate(stage_num_tokens_across_dp)
+        }
+        forward_batch.afd_ubatch_slices = ubatch_slices
+        forward_batch.afd_ubatch_slices_padded = ubatch_slices_padded
+        logger.info(
+            "[AFD-PHASE1] prepared %d AFD stages: local_lens=%s, "
+            "local_starts=%s, req_starts=%s, dp_stage_lens=%s, is_warmup=%s",
+            num_stages,
+            stage_token_lens,
+            stage_start_locs,
+            stage_req_start_locs,
+            [counts.tolist() for counts in stage_num_tokens_across_dp],
+            _is_afd_warmup_forward_batch(forward_batch),
+        )
+
+        is_afd_warmup = _is_afd_warmup_forward_batch(forward_batch)
+        self.afd_connector.update_state_from_dp_metadata(
+            dp_metadata_list, is_warmup=is_afd_warmup
+        )
+        if self.afd_connector._is_attn_top_min_size_rank(self.afd_connector.world_rank):
+            self.afd_connector.send_dp_metadata_list(
+                dp_metadata_list, is_warmup=is_afd_warmup
+            )
 
     def _preprocess_logits(
         self, logits_output: LogitsProcessorOutput, sampling_info: SamplingBatchInfo

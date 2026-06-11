@@ -828,6 +828,11 @@ class TokenizerManager(TokenizerCommunicatorMixin):
     ):
         trace_slice_start("dispatch", obj.rid)
         tokenized_obj.trace_context = trace_get_proc_propagate_context(obj.rid)
+        logger.debug(
+            "[AFD-TOKMGR-SEND] _send_one_request: rid=%s, type=%s",
+            obj.rid,
+            type(tokenized_obj).__name__,
+        )
         self.send_to_scheduler.send_pyobj(tokenized_obj)
         state = ReqState([], False, asyncio.Event(), obj, created_time=created_time)
         self.rid_to_state[obj.rid] = state
@@ -1385,8 +1390,24 @@ class TokenizerManager(TokenizerCommunicatorMixin):
 
     async def handle_loop(self):
         """The event loop that handles requests"""
+        logger.debug(
+            "[AFD-TOKMGR] handle_loop started, waiting for detokenizer messages"
+        )
+
+        msg_count = 0
         while True:
             recv_obj = await self.recv_from_detokenizer.recv_pyobj()
+            msg_count += 1
+            if msg_count <= 10 or msg_count % 100 == 0:
+                logger.debug(
+                "[AFD-TOKMGR] received from detokenizer: type=%s, rids=%s",
+                type(recv_obj).__name__,
+                (
+                    getattr(recv_obj, "rids", None)[:3]
+                    if getattr(recv_obj, "rids", None)
+                    else None
+                ),
+            )
             self._result_dispatcher(recv_obj)
             self.last_receive_tstamp = time.time()
 

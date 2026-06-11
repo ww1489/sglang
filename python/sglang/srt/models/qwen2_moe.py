@@ -577,7 +577,17 @@ class Qwen2MoeModel(nn.Module):
             residual = pp_proxy_tensors["residual"]
 
         aux_hidden_states = []
-        if forward_batch.can_run_tbo:
+        # AFD mode: use forward_with_afd for per-layer P2P communication
+        afd_info = getattr(forward_batch, "afd_forward_info", None)
+        if (
+            afd_info is not None
+            and afd_info.afd_connector is not None
+            and hasattr(self, "forward_with_afd")
+        ):
+            hidden_states, residual = self.forward_with_afd(
+                hidden_states, residual, positions, forward_batch, afd_info
+            )
+        elif forward_batch.can_run_tbo:
             hidden_states, residual = model_forward_maybe_tbo(
                 layers=self.layers,
                 enable_tbo=True,

@@ -107,6 +107,16 @@ class PyNcclCommunicator:
         # `torch.cuda.device` is a context manager that changes the
         # current cuda device to the specified one
         with torch.cuda.device(device):
+            # Clear any pre-existing CUDA errors before ncclCommInitRank
+            torch.cuda.synchronize(device)
+            logger.info(
+                "PyNcclCommunicator: about to ncclCommInitRank "
+                "rank=%d, world_size=%d, device=%s, "
+                "unique_id_first4=%s, group_type=%s",
+                self.rank, self.world_size, device,
+                list(self.unique_id.internal[:4]),
+                type(group).__name__,
+            )
             self.comm: ncclComm_t = self.nccl.ncclCommInitRank(
                 self.world_size, self.unique_id, self.rank
             )

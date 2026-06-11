@@ -23,8 +23,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import torch
 from torch import nn
 
-from sglang.srt.afd.afd_model import AFDProxyAttention
-from sglang.srt.afd.afd_type import afd_is_attn, afd_is_ffn, get_afd_role
+from sglang.srt.afd.afd_model import AFDProxyAttention, AFDProxyMLP
+from sglang.srt.afd.afd_type import AFDRole, afd_is_attn, afd_is_ffn, get_afd_role
 from sglang.srt.distributed import (
     get_moe_expert_parallel_world_size,
     get_pp_group,
@@ -135,9 +135,6 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         use_reduce_scatter: bool = False,
     ) -> torch.Tensor:
 
-        if get_afd_role() is not None:
-            return self.forward_afd(hidden_states, forward_batch)
-
         if not get_moe_a2a_backend().is_deepep():
             return self.forward_normal(
                 hidden_states, should_allreduce_fusion, use_reduce_scatter
@@ -151,37 +148,6 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
             for name, x in self.experts.named_parameters()
             if name not in ["correction_bias"]
         ]
-
-    def forward_afd(
-        self,
-        hidden_states: torch.Tensor,
-        forward_batch: ForwardBatch,
-    ) -> torch.Tensor:
-
-        if afd_is_ffn():
-            self.experts(hidden_states, None)
-            return hidden_states
-
-        num_tokens, hidden_dim = hidden_states.shape
-        hidden_states = hidden_states.view(-1, hidden_dim)
-
-        # router_logits: (num_tokens, n_experts)
-        router_logits, _ = self.gate(hidden_states)
-
-        if num_tokens == 0:
-            topk_ids = torch.full(
-                (0, self.top_k), -1, dtype=torch.int, device=hidden_states.device
-            )
-            topk_weights = torch.empty(
-                (0, self.top_k), dtype=torch.float32, device=hidden_states.device
-            )
-
-            topk_output = StandardTopKOutput(topk_weights, topk_ids, router_logits)
-        else:
-            topk_output = self.topk(hidden_states, router_logits)
-
-        final_hidden_states = self.experts(hidden_states, topk_output, forward_batch)
-        return final_hidden_states
 
     def forward_normal(
         self,
@@ -534,7 +500,9 @@ class Qwen3MoeDecoderLayer(nn.Module):
             is_previous_layer_sparse=is_previous_layer_sparse,
         )
 
-        if self.is_layer_sparse:
+        if afd_is_attn():
+            self.mlp = AFDProxyMLP()
+        elif self.is_layer_sparse:
             self.mlp = Qwen3MoeSparseMoeBlock(
                 layer_id=self.layer_id,
                 config=config,
@@ -562,6 +530,9 @@ class Qwen3MoeDecoderLayer(nn.Module):
             is_last_layer=(self.layer_id == self.config.num_hidden_layers - 1),
         )
 
+        role = get_afd_role()
+        self.afd_role = "attention" if role == AFDRole.AFD_ROLE_ATTN else None
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -585,6 +556,10 @@ class Qwen3MoeDecoderLayer(nn.Module):
             hidden_states, residual, forward_batch
         )
 
+        # AFD attention-side: skip MLP, return post-layernorm hidden_states
+        if self.afd_role == "attention":
+            return hidden_states, residual
+
         should_allreduce_fusion = (
             self.layer_communicator.should_fuse_mlp_allreduce_with_next_layer(
                 forward_batch
@@ -606,6 +581,36 @@ class Qwen3MoeDecoderLayer(nn.Module):
             hidden_states, residual = self.layer_communicator.postprocess_layer(
                 hidden_states, residual, forward_batch
             )
+
+        return hidden_states, residual
+
+    def forward_attn_only(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        residual: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Attention + post_attention_layernorm only (no MLP).
+
+        Used by AFD ATTN side: run attention and layernorm, then send
+        the post-layernorm hidden_states to FFN for MoE computation.
+        Returns (hidden_states_for_mlp, residual).
+        """
+        hidden_states, residual = self.layer_communicator.prepare_attn(
+            hidden_states, residual, forward_batch
+        )
+
+        if hidden_states.shape[0] != 0:
+            hidden_states = self.self_attn(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+            )
+
+        hidden_states, residual = self.layer_communicator.prepare_mlp(
+            hidden_states, residual, forward_batch
+        )
 
         return hidden_states, residual
 
@@ -666,6 +671,26 @@ class Qwen3MoeDecoderLayer(nn.Module):
         )
         return output
 
+    def compute_ffn_output(
+        self, hidden_states: torch.Tensor, forward_batch=None
+    ) -> torch.Tensor:
+        """Execute only the FFN (MoE) part of this layer.
+        Called by FFN server for per-layer computation.
+        The hidden_states have already been through post_attention_layernorm on the ATTN side.
+        """
+        if forward_batch is None:
+            # FFN server has no ForwardBatch. Build a lightweight substitute
+            # with the attributes DeepEP MoE needs:
+            #   is_extend_in_batch (bool) -> False (FFN only does decode)
+            #   num_token_non_padded (Optional[Tensor]) -> None
+            from types import SimpleNamespace
+
+            forward_batch = SimpleNamespace(
+                is_extend_in_batch=False, num_token_non_padded=None
+            )
+        hidden_states = self.mlp(hidden_states, forward_batch=forward_batch)
+        return hidden_states
+
 
 class Qwen3MoeModel(Qwen2MoeModel):
     def __init__(
@@ -682,6 +707,294 @@ class Qwen3MoeModel(Qwen2MoeModel):
             decoder_layer_type=Qwen3MoeDecoderLayer,
             alt_stream=alt_stream,
         )
+
+    def forward_with_afd(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch,
+        afd_forward_info,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Forward pass with AFD: ATTN side runs attention+layernorm per layer,
+        sends post-layernorm hidden_states to FFN, receives MoE output back.
+
+        For multi-stage (num_of_stages > 1), this method dispatches to a
+        dual-stream interleaved scheduler that achieves true GPU-level
+        compute/comm overlap (no CPU ping-pong). For single-stage (the
+        recursive call from a parent dispatch is no longer used), it falls
+        back to the single-stage loop.
+        """
+        from sglang.srt.afd.connector.metadata import AFDConnectorMetadata
+        from sglang.srt.afd.ubatch_wrapper import (
+            get_afd_comm_stream,
+            make_afd_stage_inputs,
+            restore_afd_attn_backend_metadata,
+        )
+        import sglang.srt.afd.forward_info as afd_fi
+
+        connector = afd_forward_info.afd_connector
+        layers = self.layers[self.start_layer : self.end_layer]
+        stage_lens = list(afd_forward_info.afd_tokens_lens or [hidden_states.shape[0]])
+        stage_starts = list(afd_forward_info.afd_tokens_start_loc or [0])
+        num_stages = int(
+            getattr(afd_forward_info, "num_of_stages", len(stage_lens)) or 1
+        )
+        if len(stage_lens) != num_stages or len(stage_starts) != num_stages:
+            raise ValueError(
+                "AFD stage metadata mismatch: "
+                f"num_stages={num_stages}, starts={stage_starts}, lens={stage_lens}"
+            )
+        stage_idx = int(getattr(afd_forward_info, "afd_stage_idx", 0) or 0)
+        if stage_idx < 0 or stage_idx >= num_stages:
+            raise ValueError(
+                "AFD stage index out of range: "
+                f"stage_idx={stage_idx}, num_stages={num_stages}"
+            )
+
+        # ----------------- Multi-stage dual-stream path -----------------
+        # When num_stages > 1, run a single-threaded scheduler that queues
+        # work onto two CUDA streams and synchronizes via cudaEvent. The
+        # GPU executes both streams in parallel.
+        if (
+            num_stages > 1
+            and stage_idx == 0
+            and hidden_states.shape[0] == sum(stage_lens)
+            and hidden_states.is_cuda
+        ):
+            logger.info(
+                "[AFD] dual-stream dispatch: layers=%d, stages=%d, stage_lens=%s",
+                len(layers),
+                num_stages,
+                stage_lens,
+            )
+            stage_inputs = make_afd_stage_inputs(
+                hidden_states=hidden_states,
+                residual=residual,
+                positions=positions,
+                forward_batch=forward_batch,
+                afd_forward_info=afd_forward_info,
+            )
+            return self._forward_with_afd_dual_stream(
+                stage_inputs=stage_inputs,
+                layers=layers,
+                connector=connector,
+                num_stages=num_stages,
+                stage_lens=stage_lens,
+                comm_stream=get_afd_comm_stream(hidden_states.device),
+                compute_stream=torch.cuda.current_stream(hidden_states.device),
+            )
+
+        # ----------------- Single-stage path -----------------
+        logger.info(
+            "[AFD] forward_with_afd: num_tokens=%d, num_layers=%d, "
+            "start_layer=%d, end_layer=%d, num_stages=%d, stage_lens=%s",
+            hidden_states.shape[0],
+            len(layers),
+            self.start_layer,
+            self.end_layer,
+            num_stages,
+            stage_lens,
+        )
+
+        prev_layer = None
+        for layer_idx, layer in enumerate(layers):
+            if layer_idx > 0:
+                afd_fi._current_afd_stage_idx = stage_idx
+                ffn_output = connector.recv_ffn_output(ref_tensor=hidden_states)
+                hidden_states, residual = (
+                    prev_layer.layer_communicator.postprocess_layer(
+                        ffn_output, residual, forward_batch
+                    )
+                )
+
+            restore_afd_attn_backend_metadata(forward_batch)
+            hidden_states, residual = layer(
+                positions, hidden_states, forward_batch, residual
+            )
+
+            abs_layer_idx = self.start_layer + layer_idx
+            afd_fi._current_afd_stage_idx = stage_idx
+            metadata = AFDConnectorMetadata.create_attention_metadata(
+                layer_idx=abs_layer_idx,
+                stage_idx=stage_idx,
+                seq_len=hidden_states.shape[0],
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+                num_of_stages=num_stages,
+                afd_tokens_lens=stage_lens,
+            )
+            connector.send_attn_output(hidden_states, metadata)
+            prev_layer = layer
+
+        afd_fi._current_afd_stage_idx = stage_idx
+        ffn_output = connector.recv_ffn_output(ref_tensor=hidden_states)
+        hidden_states, residual = layers[-1].layer_communicator.postprocess_layer(
+            ffn_output, residual, forward_batch
+        )
+        return hidden_states, residual
+
+    def _forward_with_afd_dual_stream(
+        self,
+        stage_inputs,
+        layers,
+        connector,
+        num_stages,
+        stage_lens,
+        comm_stream,
+        compute_stream,
+    ):
+        """Dual-stream interleaved scheduler with batched send/recv.
+
+        Single CPU thread queues GPU work onto two CUDA streams:
+          - compute_stream: layer attention/layernorm + postprocess
+          - comm_stream:    NCCL send/recv
+
+        Per-layer comm_stream pattern:
+          [send_s0, send_s1, ..., send_sN, recv_s0, recv_s1, ..., recv_sN]
+
+        This "all sends first, all recvs after" pattern lets the GPU pipeline
+        ATTN sends concurrently while FFN is computing, then receives results
+        as they come back. This produces the best compute/comm overlap in nsys.
+
+        IMPORTANT: This pattern requires the FFN side to post recvs for ALL
+        stages of a layer BEFORE starting compute. Otherwise the per-stage
+        sequential FFN processing would deadlock with the batched ATTN sends:
+          - ATTN posts send_s0, send_s1, then waits for recv_s0
+          - FFN posts recv_s0 → matches ATTN send_s0, FFN starts compute_s0
+          - FFN's send_s0 needs ATTN's recv_s0, but ATTN recv_s0 is queued
+            AFTER send_s1 on the same comm_stream
+          - ATTN's send_s1 needs FFN's recv_s1, which FFN won't post until
+            after send_s0 → DEADLOCK
+        With FFN batching all recvs first, this deadlock is broken.
+
+        Cross-stream data dependencies via cudaEvent:
+          - send waits for that stage's attention done (attn_done[s])
+          - postprocess waits for that stage's recv done (recv_done[s])
+
+        CPU lookahead bound via GPU-side wait_event: cap in-flight layers on
+        GPU at CPU_LOOKAHEAD_LAYERS without blocking CPU.
+        """
+        from sglang.srt.afd.connector.metadata import AFDConnectorMetadata
+        from sglang.srt.afd.ubatch_wrapper import restore_afd_attn_backend_metadata
+        import sglang.srt.afd.forward_info as afd_fi
+
+        device = stage_inputs[0].hidden_states.device
+        # Per-stage running state
+        hidden = [si.hidden_states for si in stage_inputs]
+        residual = [si.residual for si in stage_inputs]
+        positions = [si.positions for si in stage_inputs]
+        fbs = [si.forward_batch for si in stage_inputs]
+
+        # cudaEvents for cross-stream sync
+        attn_done = [torch.cuda.Event() for _ in range(num_stages)]
+        recv_done = [torch.cuda.Event() for _ in range(num_stages)]
+
+        # CPU lookahead bound: cap in-flight layers on GPU. Bound CPU via
+        # GPU-side event wait (not CPU synchronize) to keep CPU/GPU concurrent.
+        # For cross-machine NCCL this prevents the CPU from racing too far
+        # ahead of the network and overflowing NCCL internal buffers.
+        CPU_LOOKAHEAD_LAYERS = 4
+        comm_done_history = [None] * len(layers)
+
+        # ATTN-side per-stage send buffer holders (recv'd FFN output goes back here)
+        ffn_output = [None] * num_stages
+
+        for layer_idx, layer in enumerate(layers):
+            abs_layer_idx = self.start_layer + layer_idx
+
+            # ---- compute_stream: postprocess (depends on recv) + attention ----
+            with torch.cuda.stream(compute_stream):
+                for s in range(num_stages):
+                    if layer_idx > 0:
+                        # Wait for this stage's recv from previous layer
+                        compute_stream.wait_event(recv_done[s])
+                        # Postprocess uses prev layer's communicator
+                        prev_layer = layers[layer_idx - 1]
+                        hidden[s], residual[s] = (
+                            prev_layer.layer_communicator.postprocess_layer(
+                                ffn_output[s], residual[s], fbs[s]
+                            )
+                        )
+
+                    # Restore per-stage attn backend metadata before running attn
+                    restore_afd_attn_backend_metadata(fbs[s])
+                    afd_fi._current_afd_stage_idx = s
+                    hidden[s], residual[s] = layer(
+                        positions[s], hidden[s], fbs[s], residual[s]
+                    )
+                    # Record attention done so send can wait for it
+                    attn_done[s].record(compute_stream)
+
+            # ---- comm_stream: all sends, then all recvs (max overlap) ----
+            # Requires FFN to post all recvs of a layer before computing.
+            with torch.cuda.stream(comm_stream):
+                # GPU-side CPU lookahead bound: comm_stream waits for layer
+                # (L - K) comm to complete before starting layer L's comm.
+                # CPU is NOT blocked, but GPU caps in-flight layers at K.
+                if layer_idx >= CPU_LOOKAHEAD_LAYERS:
+                    old_event = comm_done_history[layer_idx - CPU_LOOKAHEAD_LAYERS]
+                    if old_event is not None:
+                        comm_stream.wait_event(old_event)
+
+                # All sends (each waits for its stage's attention)
+                for s in range(num_stages):
+                    comm_stream.wait_event(attn_done[s])
+                    afd_fi._current_afd_stage_idx = s
+                    metadata = AFDConnectorMetadata.create_attention_metadata(
+                        layer_idx=abs_layer_idx,
+                        stage_idx=s,
+                        seq_len=hidden[s].shape[0],
+                        dtype=hidden[s].dtype,
+                        device=device,
+                        num_of_stages=num_stages,
+                        afd_tokens_lens=stage_lens,
+                    )
+                    connector.send_attn_output(hidden[s], metadata)
+
+                # All recvs (reusing hidden[s] as buffer is safe: send→recv
+                # are serial on comm_stream; postprocess waits for recv_done).
+                for s in range(num_stages):
+                    afd_fi._current_afd_stage_idx = s
+                    ffn_output[s] = connector.recv_ffn_output(ref_tensor=hidden[s])
+                    recv_done[s].record(comm_stream)
+
+                # Record per-layer comm done for CPU lookahead bound
+                layer_done_event = torch.cuda.Event()
+                layer_done_event.record(comm_stream)
+                comm_done_history[layer_idx] = layer_done_event
+
+            if layer_idx <= 2:
+                logger.info(
+                    "[AFD-DUAL] layer=%d queued: stages=%d (batched send/recv)",
+                    abs_layer_idx, num_stages,
+                )
+
+        # ---- Final layer: postprocess after last recv, on compute_stream ----
+        last_layer = layers[-1]
+        with torch.cuda.stream(compute_stream):
+            for s in range(num_stages):
+                compute_stream.wait_event(recv_done[s])
+                hidden[s], residual[s] = (
+                    last_layer.layer_communicator.postprocess_layer(
+                        ffn_output[s], residual[s], fbs[s]
+                    )
+                )
+
+        # Concat per-stage outputs back to a single tensor
+        merged_hidden = torch.cat(hidden, dim=0)
+        merged_residual = (
+            torch.cat([r for r in residual if r is not None], dim=0)
+            if any(r is not None for r in residual)
+            else None
+        )
+        return merged_hidden, merged_residual
+
+    def compute_ffn_output(
+        self, hidden_states: torch.Tensor, layer_idx: int, forward_batch=None
+    ) -> torch.Tensor:
+        """Compute FFN output for a single layer. Called by FFN server."""
+        return self.layers[layer_idx].compute_ffn_output(hidden_states, forward_batch)
 
 
 class Qwen3MoeForCausalLM(nn.Module):
@@ -812,6 +1125,12 @@ class Qwen3MoeForCausalLM(nn.Module):
             ]  # Specific layers for EAGLE3 support
         else:
             self.model.layers_to_capture = [val + 1 for val in layer_ids]
+
+    def compute_ffn_output(
+        self, hidden_states: torch.Tensor, layer_idx: int, forward_batch=None
+    ) -> torch.Tensor:
+        """Compute FFN output for a single layer. Top-level entry for FFN server."""
+        return self.model.compute_ffn_output(hidden_states, layer_idx, forward_batch)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
 

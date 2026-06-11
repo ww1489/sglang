@@ -6,6 +6,7 @@ import time
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 import torch
+import zmq
 
 from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -195,6 +196,13 @@ class SchedulerOutputProcessorMixin:
                     # being chunked reqs' prefill is not finished
                     req.is_chunked -= 1
 
+        logger.debug(
+            "[AFD-PREFILL] process_batch_result_prefill: num_reqs=%d, "
+            "finished=[%s], output_ids_len=[%s]",
+            len(batch.reqs),
+            ", ".join(str(r.finished()) for r in batch.reqs),
+            ", ".join(str(len(r.output_ids)) for r in batch.reqs),
+        )
         self.stream_output(batch.reqs, batch.return_logprob, skip_stream_req)
 
     def process_batch_result_decode(
@@ -291,6 +299,13 @@ class SchedulerOutputProcessorMixin:
                 req.grammar.finished = req.finished()
 
         self.set_next_batch_sampling_info_done(batch)
+        logger.debug(
+            "[AFD-DECODE] process_batch_result_decode: num_reqs=%d, "
+            "finished=[%s], output_ids_len=[%s]",
+            len(batch.reqs),
+            ", ".join(str(r.finished()) for r in batch.reqs),
+            ", ".join(str(len(r.output_ids)) for r in batch.reqs),
+        )
         self.stream_output(batch.reqs, batch.return_logprob)
         self.token_to_kv_pool_allocator.free_group_end()
 
@@ -708,6 +723,14 @@ class SchedulerOutputProcessorMixin:
             if self.model_config.is_multimodal_gen:
                 return
 
+            logger.debug(
+                "[AFD-STREAM] send_to_detokenizer: rids=%s, finished=%s, "
+                "num_output_ids=%s, completion_tokens=%s",
+                rids,
+                finished_reasons,
+                [len(ids) for ids in output_ids] if output_ids else None,
+                completion_tokens,
+            )
             self.send_to_detokenizer.send_pyobj(
                 BatchTokenIDOut(
                     rids,
@@ -740,6 +763,7 @@ class SchedulerOutputProcessorMixin:
                     placeholder_tokens_val=None,
                 )
             )
+            logger.debug("[AFD-STREAM] send_to_detokenizer: done")
 
     def stream_output_embedding(self: Scheduler, reqs: List[Req]):
         rids = []

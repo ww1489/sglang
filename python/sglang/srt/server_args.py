@@ -203,7 +203,7 @@ class ServerArgs:
     download_dir: Optional[str] = None
     base_gpu_id: int = 0
     gpu_id_step: int = 1
-    sleep_on_idle: bool = False
+    sleep_on_idle: bool = True
 
     # Logging
     log_level: str = "info"
@@ -441,7 +441,10 @@ class ServerArgs:
     max_mamba_cache_size: Optional[int] = None
     mamba_ssm_dtype: str = "float32"
 
-    # For AFD
+    # For AFD (new style)
+    afd_config: Optional["AFDConfig"] = None
+
+    # For AFD (legacy, kept for backward compat)
     afd_role: Optional[AFDRole] = None
     afd_transfer_backend: Literal["stepmesh"] = "stepmesh"
     afd_ffn_addr: Optional[str] = None
@@ -1260,6 +1263,8 @@ class ServerArgs:
         )
         parser.add_argument(
             "--skip-server-warmup",
+            "--skip-warmup",
+            dest="skip_server_warmup",
             action="store_true",
             help="If set, skip warmup.",
         )
@@ -2643,6 +2648,14 @@ class ServerArgs:
 
         # For AFD
         parser.add_argument(
+            "--afd-config",
+            type=str,
+            default=None,
+            help='AFD config as JSON string, e.g. \'{"afd_role": "ffn", "afd_connector": "p2pconnector", "afd_host": "127.0.0.1", "afd_port": 1239}\'',
+        )
+
+        # For AFD (legacy, kept for backward compat)
+        parser.add_argument(
             "--afd-role",
             type=AFDRole,
             choices=list(AFDRole),
@@ -2795,6 +2808,7 @@ class ServerArgs:
             ], f"To use priority scheduling, schedule_policy must be 'fcfs' or 'lof'. '{self.schedule_policy}' is not supported."
 
         # Check AFD
+        self._process_afd_config()
         self.check_afd_server_args()
 
     def check_lora_server_args(self):
@@ -2886,25 +2900,57 @@ class ServerArgs:
                     and (self.max_lora_chunk_size & (self.max_lora_chunk_size - 1)) == 0
                 ), "--max-lora-chunk-size must be a power of 2 between 16 and 128."
 
+    def _process_afd_config(self):
+        """Process AFD configuration from either --afd-config or legacy args."""
+        from sglang.srt.afd.afd_config import AFDConfig
+
+        if self.afd_config is not None:
+            if isinstance(self.afd_config, str):
+                self.afd_config = AFDConfig.from_json(self.afd_config)
+        elif self.afd_role is not None:
+            # Backward compat: construct AFDConfig from legacy args
+            self.afd_config = AFDConfig(
+                afd_role=(
+                    "attention" if self.afd_role == AFDRole.AFD_ROLE_ATTN else "ffn"
+                ),
+                afd_connector="p2pconnector",
+                afd_host=(
+                    self.afd_ffn_addr.split(":")[0]
+                    if self.afd_ffn_addr
+                    else "127.0.0.1"
+                ),
+                afd_port=(
+                    int(self.afd_ffn_addr.split(":")[1]) if self.afd_ffn_addr else 1239
+                ),
+            )
+
     def check_afd_server_args(self):
-        if self.afd_role is None:
+        if self.afd_config is None:
             return
 
-        # Either not compatible or temporarily unsupported.
-        assert self.disable_cuda_graph, "Cuda graph is not supported for AFD."
-        assert (
-            self.disable_overlap_schedule
-        ), "Overlap schedule is not supported for AFD."
+        # ATTN side constraints — cuda graph is not supported
+        if self.afd_config.is_attention_server:
+            assert (
+                self.disable_cuda_graph
+            ), "Cuda graph is not supported for AFD attention side."
 
         assert self.nnodes == 1, "Multi-node distribution is not supported for AFD."
         assert (
             self.disaggregation_mode == "null"
         ), "Disaggregation mode is not supported for AFD."
         assert self.pp_size == 1, "PP is not supported for AFD."
-        if self.tp_size > 1:
-            assert (
-                self.enable_dp_attention
-            ), "DP attention must be enabled if tp_size > 1 for AFD"
+        if self.afd_config.is_attention_server and self.tp_size > 1:
+            # In AFD, each ATTN GPU runs full attention independently (DP-style),
+            # matching vLLM's design where ATTN uses DP with TP=1.
+            # Set dp_size = tp_size so that attn_tp_size = tp_size // dp_size = 1,
+            # meaning each GPU holds all attention heads and processes its own batch.
+            if self.dp_size != self.tp_size:
+                self.dp_size = self.tp_size
+            if not self.enable_dp_attention:
+                self.enable_dp_attention = True
+            # Re-run data parallelism setup since dp_size/enable_dp_attention changed
+            # after __post_init__ already ran _handle_data_parallelism with dp_size=1.
+            self._handle_data_parallelism()
 
         assert self.moe_a2a_backend == "none", "MoE A2A is not compatible with AFD."
         assert (
@@ -3047,6 +3093,11 @@ def prepare_server_args(argv: List[str]) -> ServerArgs:
 ZMQ_TCP_PORT_DELTA = 233
 
 
+def _is_zmq_tcp_port_range_available(port_base: int) -> bool:
+    # tokenizer, detokenizer, rpc, metrics, and controller scheduler input.
+    return all(is_port_available(port_base + offset) for offset in range(5))
+
+
 @dataclasses.dataclass
 class PortArgs:
     # The ipc filename for tokenizer to receive inputs from detokenizer (zmq)
@@ -3087,7 +3138,12 @@ class PortArgs:
 
         # always use TCP for AFD
         afd_ipc_name = None
-        if server_args.afd_role is not None:
+        if server_args.afd_config is not None:
+            afd_ipc_name = (
+                f"tcp://{server_args.afd_config.afd_host}"
+                f":{server_args.afd_config.afd_port}"
+            )
+        elif server_args.afd_role is not None:
             assert (
                 server_args.afd_ffn_addr is not None
             ), "Please provide --afd-ffn-addr for AFD"
@@ -3117,8 +3173,14 @@ class PortArgs:
             )
         else:
             # DP attention. Use TCP + port to handle both single-node and multi-node.
+            use_local_ipc_outputs = (
+                server_args.nnodes == 1 and server_args.dist_init_addr is None
+            )
             if server_args.nnodes == 1 and server_args.dist_init_addr is None:
-                dist_init_addr = ("127.0.0.1", server_args.port + ZMQ_TCP_PORT_DELTA)
+                port_base = server_args.port + ZMQ_TCP_PORT_DELTA + 1
+                while not _is_zmq_tcp_port_range_available(port_base):
+                    port_base += 5
+                dist_init_addr = ("127.0.0.1", port_base - 1)
             elif server_args.dist_init_addr.startswith("["):  # ipv6 address
                 port_num, host = configure_ipv6(server_args.dist_init_addr)
                 dist_init_addr = (host, str(port_num))
@@ -3141,9 +3203,17 @@ class PortArgs:
                 scheduler_input_port = port_base + 4 + 1 + dp_rank
 
             return PortArgs(
-                tokenizer_ipc_name=f"tcp://{dist_init_host}:{port_base}",
+                tokenizer_ipc_name=(
+                    f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}"
+                    if use_local_ipc_outputs
+                    else f"tcp://{dist_init_host}:{port_base}"
+                ),
                 scheduler_input_ipc_name=f"tcp://{dist_init_host}:{scheduler_input_port}",
-                detokenizer_ipc_name=f"tcp://{dist_init_host}:{detokenizer_port}",
+                detokenizer_ipc_name=(
+                    f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}"
+                    if use_local_ipc_outputs
+                    else f"tcp://{dist_init_host}:{detokenizer_port}"
+                ),
                 nccl_port=nccl_port,
                 rpc_ipc_name=f"tcp://{dist_init_host}:{rpc_port}",
                 metrics_ipc_name=f"tcp://{dist_init_host}:{metrics_ipc_name}",

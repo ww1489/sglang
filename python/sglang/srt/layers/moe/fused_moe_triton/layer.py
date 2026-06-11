@@ -344,26 +344,19 @@ class FusedMoE(torch.nn.Module):
         else:
             start = 0
 
-        if _is_cpu:
-            expert_data, loaded_weight = narrow_padded_param_and_loaded_weight(
-                expert_data,
-                loaded_weight,
-                start,
-                shard_size * tp_rank,
-                shard_dim,
-                shard_size,
-                not self.use_presharded_weights,
-            )
-        else:
-            if not self.use_presharded_weights:
-                if not is_bias and self.use_triton_kernels:
-                    # do not transpose for bias
-                    loaded_weight = loaded_weight.transpose(-2, -1)
-                loaded_weight = loaded_weight.narrow(
-                    shard_dim, shard_size * tp_rank, shard_size
-                )
+        if not is_bias and self.use_triton_kernels and not self.use_presharded_weights:
+            # Do not transpose for bias. Keep this before narrowing.
+            loaded_weight = loaded_weight.transpose(-2, -1)
 
-            expert_data = expert_data.narrow(shard_dim, start, shard_size)
+        expert_data, loaded_weight = narrow_padded_param_and_loaded_weight(
+            expert_data,
+            loaded_weight,
+            start,
+            shard_size * tp_rank,
+            shard_dim,
+            shard_size,
+            not self.use_presharded_weights,
+        )
         expert_data.copy_(loaded_weight)
 
     def _load_w2(
@@ -413,23 +406,18 @@ class FusedMoE(torch.nn.Module):
             # for w2 in TP, it shards the input_features, i.e., shard_dim=2
             shard_size = expert_data.shape[shard_dim]
 
-        if _is_cpu:
-            expert_data, loaded_weight = narrow_padded_param_and_loaded_weight(
-                expert_data,
-                loaded_weight,
-                0,  # param_data_start
-                shard_size * tp_rank,
-                shard_dim,
-                shard_size,
-                not self.use_presharded_weights,
-            )
-        else:
-            if not is_bias and not self.use_presharded_weights:
-                if self.use_triton_kernels:
-                    loaded_weight = loaded_weight.transpose(-2, -1)
-                loaded_weight = loaded_weight.narrow(
-                    shard_dim, shard_size * tp_rank, shard_size
-                )
+        if not is_bias and self.use_triton_kernels and not self.use_presharded_weights:
+            loaded_weight = loaded_weight.transpose(-2, -1)
+
+        expert_data, loaded_weight = narrow_padded_param_and_loaded_weight(
+            expert_data,
+            loaded_weight,
+            0,  # param_data_start
+            shard_size * tp_rank,
+            shard_dim,
+            shard_size,
+            not self.use_presharded_weights,
+        )
 
         # w2, down_proj: Load into only logical weight of w2.
         expert_data.copy_(loaded_weight)
